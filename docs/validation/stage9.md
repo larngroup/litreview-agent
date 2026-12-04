@@ -1,0 +1,1 @@
+When neither full-text pages nor an abstract are available, extraction returns no items and records an extraction_errors event. The progress/log summary nevertheless labels the basis as abstract; this label does not imply that an abstract was available or processed.

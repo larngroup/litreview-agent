@@ -88,8 +88,8 @@ col2.metric("Without abstract", sum(not p["has_abstract"] for p in papers))
 col3.metric("Screened (current criteria)", sum(p["screening"] is not None for p in papers))
 col4.metric("Human-reviewed", sum(p["review"] is not None for p in papers))
 
-tab_criteria, tab_search, tab_screen, tab_review, tab_fulltext, tab_export, tab_log = st.tabs(
-    ["Criteria", "Search", "Screening", "Review", "Full text", "Export", "Log"])
+tab_criteria, tab_search, tab_screen, tab_review, tab_fulltext, tab_evidence, tab_export, tab_log = st.tabs(
+    ["Criteria", "Search", "Screening", "Review", "Full text", "Evidence & synthesis", "Export", "Log"])
 
 # --------------------------------------------------------------------------- criteria
 with tab_criteria:
@@ -240,6 +240,67 @@ with tab_fulltext:
     st.dataframe([{k: a[k] for k in ("paper_id", "title", "access_status", "download_status", "parse_status",
                                      "license", "oa_version", "n_pages", "pdf_url", "landing_url", "error")}
                   for a in project_assets(conn, project_id)], hide_index=True)
+
+# ---------------------------------------------------------------------------
+# evidence and synthesis
+with tab_evidence:
+    from literature_agent.evidence import store as evidence_store
+
+    st.write("Evidence is extracted from human-included papers (full text when available, otherwise the "
+             "abstract). Each item carries a verbatim quote; items whose quote is not found in the text are "
+             "marked unverified and excluded from synthesis.")
+    ev_col1, ev_col2 = st.columns(2)
+    if ev_col1.button("Extract evidence"):
+        try:
+            provider = get_provider(settings, provider_name, model_name)
+        except (LLMError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            ev_bar = st.progress(0.0, text="Starting...")
+            ev_counts = pipeline.run_extraction(
+                conn, project_id, provider,
+                on_progress=lambda i, n, s: ev_bar.progress(i / n, text=f" {i}/{n}: {s['items']} items"))
+            st.success(f"Finished: {dict(ev_counts) or 'nothing to extract'}")
+    if ev_col2.button("Run synthesis"):
+        try:
+            provider = get_provider(settings, provider_name, model_name)
+        except (LLMError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            with st.spinner("Synthesising..."):
+                st.json(pipeline.run_synthesis(conn, project_id, provider))
+    show_unverified = st.checkbox("Show unverified items too")
+    evidence = evidence_store.evidence_for_project(conn, project_id, verified_only=not show_unverified)
+    st.dataframe([{k: e[k] for k in ("id", "paper_id", "category", "statement", "quote", "page", "basis", "verified")}
+                  for e in evidence], hide_index=True)
+    run_info, findings = evidence_store.latest_synthesis(conn, project_id)
+    if run_info:
+        st.subheader("Latest synthesis")
+        st.caption(f"Run {run_info['id']} · {run_info['model']} · {run_info['n_evidence']} evidence items"
+                   + (" · TRUNCATED: not all evidence fitted" if run_info["truncated"] else ""))
+        by_id = {e["id"]: e for e in evidence_store.evidence_for_project(conn, project_id, verified_only=False)}
+        for finding in findings:
+            with st.expander(f"[{finding['kind']}] {finding['title']} — {finding['status']}"):
+                st.write(finding["text"])
+                for label, ids in (("Supporting evidence", finding["supporting_ids"]),
+                                   ("Counter-evidence", finding["counter_ids"])):
+                    if ids:
+                        st.markdown(f"**{label}**")
+                        for eid in ids:
+                            e = by_id.get(eid)
+                            if e:
+                                st.markdown(f"- E{eid} (paper {e['paper_id']}, p.{e['page'] or '-'}): "
+                                            f"“{e['quote']}”")
+                if finding["kind"] == "gap":
+                    with st.form(f"finding_{finding['id']}"):
+                        new_status = st.selectbox("Status", ["candidate", "accepted", "rejected",
+                                                             "needs_more_evidence"],
+                                                  index=["candidate", "accepted", "rejected",
+                                                         "needs_more_evidence"].index(finding["status"]))
+                        note = st.text_input("Note", value=finding["review_note"])
+                        if st.form_submit_button("Save"):
+                            evidence_store.review_finding(conn, finding["id"], new_status, note)
+                            st.rerun()
 
 # --------------------------------------------------------------------------- export
 with tab_export:

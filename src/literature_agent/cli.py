@@ -11,6 +11,10 @@
     litagent evaluate --project NAME
     litagent fulltext --project NAME [--subset human_include|include_any|all] [--retry-failed]
     litagent fulltext-status --project NAME
+    litagent extract --project NAME [--subset ...] [--redo]
+    litagent synthesize --project NAME
+    litagent findings --project NAME
+    litagent finding-review --finding ID --status accepted|rejected|needs_more_evidence [--note "..."]
     litagent export --project NAME --format bibtex|csv|json|searches [--subset
 all] --out FILE
     litagent status --project NAME
@@ -266,6 +270,63 @@ def cmd_fulltext_status(args, settings) -> int:
               f"{(asset['error'] or asset['pdf_url'] or '')[:200]}")
     return 0
 
+
+def cmd_extract(args, settings) -> int:
+    conn = _open_db(settings)
+    project = _project(conn, args.project)
+    try:
+        provider = _make_provider(settings, args.provider, args.model)
+    except LLMError as exc:
+        print(f"ERROR: {exc}")
+        return 2
+
+    def progress(index: int, total: int, summary: dict) -> None:
+        print(f"[{index}/{total}] paper {summary['paper_id']}: {summary['items']} items "
+              f"({summary['verified']} verified, basis={summary['basis']})")
+
+    counts = pipeline.run_extraction(conn, project["id"], provider, subset=args.subset, redo=args.redo,
+                                     on_progress=progress)
+    print("Summary:", dict(counts) or "nothing to extract")
+    return 0
+
+
+def cmd_synthesize(args, settings) -> int:
+    conn = _open_db(settings)
+    project = _project(conn, args.project)
+    try:
+        provider = _make_provider(settings, args.provider, args.model)
+    except LLMError as exc:
+        print(f"ERROR: {exc}")
+        return 2
+    summary = pipeline.run_synthesis(conn, project["id"], provider)
+    print(json.dumps(summary, indent=2))
+    return 0 if summary["status"] == "ok" else 1
+
+
+def cmd_findings(args, settings) -> int:
+    from .evidence.store import latest_synthesis
+
+    conn = _open_db(settings)
+    project = _project(conn, args.project)
+    run, findings = latest_synthesis(conn, project["id"])
+    if run is None:
+        print("No synthesis yet. Run `litagent synthesize`.")
+        return 0
+    print(f"Synthesis run {run['id']} ({run['model']}, {run['created_at']}, {run['n_evidence']} evidence items)")
+    for f in findings:
+        counter = f" | counter: {f['counter_ids']}" if f["counter_ids"] else ""
+        print(f"[{f['id']}] {f['kind']:<13} {f['status']:<20} {f['title']} evidence: {f['supporting_ids']}{counter}")
+    return 0
+
+
+def cmd_finding_review(args, settings) -> int:
+    from .evidence.store import review_finding
+
+    conn = _open_db(settings)
+    review_finding(conn, args.finding, args.status, args.note or "")
+    print(f"Finding {args.finding} marked {args.status!r}.")
+    return 0
+
 def cmd_export(args, settings) -> int:
     conn = _open_db(settings)
     project = _project(conn, args.project)
@@ -403,6 +464,25 @@ def build_parser() -> argparse.ArgumentParser:
     fulltext_status = sub.add_parser("fulltext-status", help="show full-text access per paper")
     fulltext_status.add_argument("--project", required=True)
     fulltext_status.set_defaults(func=cmd_fulltext_status)
+
+    for command, helptext, func in (("extract", "extract evidence from included papers", cmd_extract), ("synthesize", "synthesise themes and candidate gaps", cmd_synthesize)):
+        p = sub.add_parser(command, help=helptext)
+        p.add_argument("--project", required=True)
+        p.add_argument("--provider", choices=PROVIDER_NAMES)
+        p.add_argument("--model")
+        if command == "extract":
+            p.add_argument("--subset", choices=pipeline.FULLTEXT_SUBSETS, default="human_include")
+            p.add_argument("--redo", action="store_true")
+        p.set_defaults(func=func)
+    findings = sub.add_parser("findings", help="list the latest synthesis findings")
+    findings.add_argument("--project", required=True)
+    findings.set_defaults(func=cmd_findings)
+    finding_review = sub.add_parser("finding-review", help="accept or reject a synthesis finding")
+    finding_review.add_argument("--finding", type=int, required=True)
+    finding_review.add_argument("--status", choices=["accepted", "rejected", "needs_more_evidence", "candidate"],
+    required=True)
+    finding_review.add_argument("--note")
+    finding_review.set_defaults(func=cmd_finding_review)
 
     status = sub.add_parser("status", help="show a project summary")
     status.add_argument("--project", required=True)

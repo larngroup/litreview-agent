@@ -45,11 +45,20 @@ def parse_model_output(text: str | None, schema: type[T]) -> T:
         )
         raise ResponseParseError(f"JSON did not match the schema: {problems}", text) from exc
 
+def _strictify(node: object) -> None:
+    if isinstance(node, dict):
+        if node.get("type") == "object" and "properties" in node:
+            node["required"] = list(node["properties"])
+            node["additionalProperties"] = False
+        for value in node.values():
+            _strictify(value)
+    elif isinstance(node, list):
+        for value in node:
+            _strictify(value)
 
 def strict_json_schema(schema: type[BaseModel]) -> dict:
     """JSON Schema for `schema` in the form strict structured-output APIs expect:
-    every property required and no additional properties."""
+    every property required and no additional properties, at every nesting level."""
     result = schema.model_json_schema()
-    result["required"] = list(result.get("properties", {}))
-    result["additionalProperties"] = False
+    _strictify(result)
     return result

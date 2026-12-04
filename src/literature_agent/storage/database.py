@@ -26,7 +26,7 @@ from typing import Any
 
 from ..models import Paper, title_key, utc_now
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_info (
@@ -148,6 +148,53 @@ CREATE TABLE IF NOT EXISTS fulltext_pages (
     page_number INTEGER NOT NULL,
     text TEXT NOT NULL,
     PRIMARY KEY (asset_id, page_number)
+);
+
+CREATE TABLE IF NOT EXISTS evidence_items (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    paper_id INTEGER NOT NULL REFERENCES papers(id) ON DELETE CASCADE,
+    category TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    quote TEXT NOT NULL,
+    page INTEGER,
+    basis TEXT NOT NULL CHECK (basis IN ('full_text', 'abstract')),
+    verified INTEGER NOT NULL CHECK (verified IN (0, 1)),
+    provider TEXT,
+    model TEXT,
+    prompt_version TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_paper ON evidence_items(project_id, paper_id);
+
+CREATE TABLE IF NOT EXISTS synthesis_runs (
+    id INTEGER PRIMARY KEY,
+    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    provider TEXT,
+    model TEXT,
+    prompt_version TEXT NOT NULL,
+    n_evidence INTEGER NOT NULL,
+    truncated INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'failed')),
+    error TEXT,
+    raw_response TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS synthesis_findings (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER NOT NULL REFERENCES synthesis_runs(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('theme', 'comparison', 'contradiction',
+    'gap')),
+    title TEXT NOT NULL,
+    text TEXT NOT NULL,
+    supporting_ids TEXT NOT NULL DEFAULT '[]',
+    counter_ids TEXT NOT NULL DEFAULT '[]',
+    status TEXT NOT NULL DEFAULT 'candidate'
+    CHECK (status IN ('candidate', 'accepted', 'rejected',
+    'needs_more_evidence')),
+    review_note TEXT NOT NULL DEFAULT '',
+    reviewed_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS events (

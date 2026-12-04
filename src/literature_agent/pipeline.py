@@ -275,3 +275,60 @@ def run_fulltext(conn, project_id: int, *, http, data_dir, openalex_api_key=None
             on_progress(index, len(papers), state)
     db.log_event(conn, project_id, "info", "fulltext_completed", "Full-text retrieval finished", dict(counts))
     return counts
+
+# ---------------------------------------------------------------------------
+# Stage 9: evidence and synthesis
+
+def run_extraction(conn, project_id: int, provider, *, subset: str = "human_include", redo: bool = False,
+                   on_progress: Callable[[int, int, dict], None] | None = None) -> Counter:
+    from .evidence import store as evidence_store
+    from .evidence.extract import PROMPT_VERSION as EVIDENCE_PROMPT, extract_evidence
+    from .fulltext.store import get_pages
+
+    papers = fulltext_candidates(conn, project_id, subset)
+    done = set() if redo else evidence_store.papers_with_evidence(conn, project_id, EVIDENCE_PROMPT)
+    todo = [p for p in papers if p["id"] not in done]
+    db.log_event(conn, project_id, "info", "extraction_started", f"Evidence extraction for {len(todo)} papers",
+                 {"provider": provider.name, "model": provider.model, "external": provider.is_external,
+                  "prompt_version": EVIDENCE_PROMPT})
+    counts: Counter = Counter()
+    for index, paper in enumerate(todo, start=1):
+        pages = get_pages(conn, paper["id"])
+        items, errors = extract_evidence(paper["title"] or "(no title)", pages=pages,
+                                         abstract=paper["abstract"], provider=provider)
+        evidence_store.replace_evidence(conn, project_id, paper["id"], items, provider=provider.name,
+                                        model=provider.model, prompt_version=EVIDENCE_PROMPT)
+        summary = {"paper_id": paper["id"], "basis": "full_text" if pages else "abstract",
+                   "items": len(items), "verified": sum(i.verified for i in items), "errors": errors}
+        if errors:
+            db.log_event(conn, project_id, "warning", "extraction_errors", "; ".join(errors)[:500], summary)
+        counts["papers"] += 1
+        counts["items"] += len(items)
+        counts["verified"] += summary["verified"]
+        counts["unverified"] += len(items) - summary["verified"]
+        counts["errors"] += len(errors)
+        if on_progress:
+            on_progress(index, len(todo), summary)
+    db.log_event(conn, project_id, "info", "extraction_completed", "Evidence extraction finished", dict(counts))
+    return counts
+
+
+def run_synthesis(conn, project_id: int, provider) -> dict:
+    from .evidence import store as evidence_store
+    from .synthesis.synthesize import PROMPT_VERSION as SYNTHESIS_PROMPT, synthesise
+
+    project = db.require_project(conn, project_id)
+    included = {p["id"] for p in fulltext_candidates(conn, project_id, "human_include")}
+    items = [i for i in evidence_store.evidence_for_project(conn, project_id, verified_only=True)
+             if i["paper_id"] in included]
+    result = synthesise(items, project["topic"], project["research_question"], provider)
+    run_id = evidence_store.save_synthesis(
+        conn, project_id, provider=provider.name, model=provider.model, prompt_version=SYNTHESIS_PROMPT, n_evidence=result["n_evidence"], truncated=result["truncated"],
+        status=result["status"],
+        findings=result["findings"], error=result["error"], raw_response=result["raw"])
+    summary = {"run_id": run_id, "status": result["status"], "findings": len(result["findings"]),
+               "rejected_without_evidence": result["rejected"], "dropped_references": result["dropped_refs"],
+               "evidence_items_used": result["n_evidence"], "truncated": result["truncated"],
+               "error": result["error"]}
+    db.log_event(conn, project_id, "info" if result["status"] == "ok" else "error", "synthesis", "Synthesis finished", summary)
+    return summary
