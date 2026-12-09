@@ -17,6 +17,7 @@
     litagent finding-review --finding ID --status accepted|rejected|needs_more_evidence [--note "..."]
     litagent export --project NAME --format bibtex|csv|json|searches [--subset
 all] --out FILE
+    litagent report --project NAME --out report.md
     litagent status --project NAME
     litagent import-json --project NAME papers.json [--evaluated evaluated.json --legacy-topic "..."]
 
@@ -327,6 +328,18 @@ def cmd_finding_review(args, settings) -> int:
     print(f"Finding {args.finding} marked {args.status!r}.")
     return 0
 
+def cmd_report(args, settings) -> int:
+    from .reporting.report import build_report
+
+    conn = _open_db(settings)
+    project = _project(conn, args.project)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(build_report(conn, project["id"]), encoding="utf-8")
+    db.log_event(conn, project["id"], "info", "report_generated", f"Report written to {out}")
+    print(f"Report written to {out}")
+    return 0
+
 def cmd_export(args, settings) -> int:
     conn = _open_db(settings)
     project = _project(conn, args.project)
@@ -483,6 +496,11 @@ def build_parser() -> argparse.ArgumentParser:
     required=True)
     finding_review.add_argument("--note")
     finding_review.set_defaults(func=cmd_finding_review)
+
+    report = sub.add_parser("report", help="write the Markdown state-of-the-art report")
+    report.add_argument("--project", required=True)
+    report.add_argument("--out", required=True)
+    report.set_defaults(func=cmd_report)
 
     status = sub.add_parser("status", help="show a project summary")
     status.add_argument("--project", required=True)

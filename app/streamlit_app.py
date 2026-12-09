@@ -318,6 +318,10 @@ with tab_export:
                        mime="application/json")
     st.download_button("Search history (CSV)", search_history_csv(runs),
                        file_name=f"{project_name}_searches.csv", mime="text/csv")
+    from literature_agent.reporting.report import build_report
+
+    st.download_button("State-of-the-art report (Markdown)", build_report(conn, project_id),
+                        file_name=f"{project_name}_report.md", mime="text/markdown")
 
 # --------------------------------------------------------------------------- log
 with tab_log:
