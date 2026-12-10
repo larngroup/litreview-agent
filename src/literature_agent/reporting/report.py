@@ -102,9 +102,18 @@ def build_report(conn, project_id: int) -> str:
         "Inclusion in this report is based on **human** decisions.\n")
     
     add("## 4. Full-text access\n")
-    access = Counter((assets.get(p["id"]) or {}).get("parse_status") == "parsed" for p in included)
-    add(f"- Included papers with parsed open-access full text: {access[True]}")
-    add(f"- Included papers analysed from the abstract only (full text not accessible or not retrieved): {access[False]}")
+    access = Counter()
+    for p in included:
+        if (assets.get(p["id"]) or {}).get("parse_status") == "parsed":
+            access["full_text"] += 1
+        elif (p.get("abstract") or "").strip():
+            access["abstract_only"] += 1
+        else:
+            access["no_text"] += 1
+
+    add(f"- Included papers with parsed full text: {access['full_text']}")
+    add(f"- Included papers with abstract only: {access['abstract_only']}")
+    add(f"- Included papers without available text: {access['no_text']}")
     missing = [p for p in included if (assets.get(p["id"]) or {}).get("parse_status") != "parsed"]
     if missing:
         add("\n| Paper | Access status | Link |")
@@ -114,19 +123,28 @@ def build_report(conn, project_id: int) -> str:
             link = asset.get("landing_url") or (f"https://doi.org/{p['doi']}" if p["doi"] else "")
             add(f"| P{p['id']} {_cell(_short_citation(p))} | {asset.get('access_status', 'not attempted')} | {link} |")
     add("")
-    # TODO: Distinguish parsed full text, abstract-only availability,
-    # and papers without any available text.
 
     add("## 5. Included studies\n")
-    add("| ID | Study | Title | DOI | Evidence basis |")
+    add("| ID | Study | Title | DOI | Verified evidence basis |")
     add("|---|---|---|---|---|")
     for p in included:
-        basis = "full text" if (assets.get(p["id"]) or {}).get("parse_status") == "parsed" else "abstract only"
+        bases = {
+            e["basis"]
+            for e in evidence
+            if e["paper_id"] == p["id"]
+        }
+
+        if bases == {"full_text", "abstract"}:
+            basis = "full text and abstract"
+        elif "full_text" in bases:
+            basis = "full text"
+        elif "abstract" in bases:
+            basis = "abstract only"
+        else:
+            basis = "No verified evidence"
         doi = f"[{p['doi']}](https://doi.org/{p['doi']})" if p["doi"] else "—"
         add(f"| P{p['id']} | {_cell(_short_citation(p))} | {_cell(p['title'] or '(no title)')} | {doi} | {basis} |")
     add("")
-    # TODO: Determine evidence basis from stored evidence items,
-    # rather than from full-text availability.
 
     add("## 6. Evidence tables\n")
     add("Only evidence items whose quote was found verbatim in the source text are shown.\n")
@@ -155,9 +173,23 @@ def build_report(conn, project_id: int) -> str:
                 continue
             add(f"### {heading}\n")
             for f in items:
-                refs = ", ".join(f"E{i} {_evidence_ref(evidence_by_id[i])}" for i in f["supporting_ids"]
-                                 if i in evidence_by_id)
-                add(f"- **{f['title']}** ({f['status']}). {f['text']} Evidence: {refs}")
+                refs = ", ".join(
+                    f"E{i} {_evidence_ref(evidence_by_id[i])}"
+                    for i in f["supporting_ids"]
+                    if i in evidence_by_id
+                )
+
+                missing_refs = [
+                    f"E{i}" for i in f["supporting_ids"]
+                    if i not in evidence_by_id
+                ]
+
+                add(f"- **{f['title']}** ({f['status']}). "
+                    f"{f['text']} Evidence: {refs or 'None available'}")
+
+                if missing_refs:
+                    add(f"  - **Warning:** Supporting evidence unavailable: "
+                        f"{', '.join(missing_refs)}. Finding requires revalidation.")
             add("")
 
     add("## 8. Candidate research gaps\n")
@@ -167,34 +199,64 @@ def build_report(conn, project_id: int) -> str:
     for f in gaps:
         add(f"### {f['title']} — {f['status']}\n")
         add(f["text"] + "\n")
-        for label, ids in (("Supporting evidence", f["supporting_ids"]), ("Counter-evidence", f["counter_ids"])):
+        for label, ids in (
+            ("Supporting evidence", f["supporting_ids"]),
+            ("Counter-evidence", f["counter_ids"]),
+        ):
             refs = [i for i in ids if i in evidence_by_id]
-            if refs:
+
+            missing_refs = [
+                f"E{i}" for i in ids
+                if i not in evidence_by_id
+            ]
+
+            if refs or missing_refs:
                 add(f"*{label}:*")
+
                 for i in refs:
                     e = evidence_by_id[i]
-                    add(f"- E{i} {_evidence_ref(e)}: {e['statement']} — “{e['quote']}”")
+                    add(f"- E{i} {_evidence_ref(e)}: "
+                        f"{e['statement']} — “{e['quote']}”")
+
+                if missing_refs:
+                    add(f"- **Warning:** {label} unavailable: "
+                        f"{', '.join(missing_refs)}. Finding requires revalidation.")
         if f["review_note"]:
             add(f"\n*Reviewer note:* {f['review_note']}")
         add("")
     if not gaps:
         add("No candidate gaps recorded.\n")
-    # TODO: Detect and explicitly report missing evidence references
-    # instead of silently omitting them.
 
     add("## 9. Limitations of this review\n")
     add(f"- Sources searched: {', '.join(sorted({r['source'] for r in runs})) or 'none'}; other databases were not searched.")
-    add(f"- {access[False]} included papers were analysed from abstracts only.")
-    add(f"- {len(unverified)} extracted evidence items were discarded because their quotes could not be verified.")
+    add(f"- {access['abstract_only']} included papers had only an abstract available.")
+    add(f"- {access['no_text']} included papers had neither an abstract nor parsed full text.")
+    add(f"- Unverified evidence items in the project: {len(unverified)}. "
+        "These items remain stored in the database but are excluded "
+        "from synthesis and the report's evidence tables.")
     add("- Screening suggestions, evidence extraction and synthesis were produced by a language model; "
         "decisions and accepted findings were reviewed by a human as indicated.")
-    # TODO: Distinguish screening, extraction and synthesis providers.
-    # Avoid unsupported claims about externally transmitted data.
     if external:
-        add("- Titles, abstracts and full-text passages were sent to an external model provider.")
+        add("- An external model provider was used for screening.")
+
+    extraction_models = sorted({
+        f"{e['provider']}/{e['model']} ({e['prompt_version']})"
+        for e in evidence
+    })
+
+    add(f"- Models associated with reported evidence: "
+        f"{', '.join(extraction_models) or 'none'}")
+
+    if synthesis_run:
+        add(f"- Synthesis provider: "
+            f"{synthesis_run['provider']}/{synthesis_run['model']} "
+            f"({synthesis_run['prompt_version']}).")
+    else:
+        add("- No completed synthesis recorded.")
+
+    add("- Provider records do not constitute a complete audit "
+        "of externally transmitted data.")
     add("")
-    # TODO: Correct text availability counts and distinguish
-    # unverified evidence exclusion from deletion.
 
     add("## References\n")
     add("Generated from stored metadata only; fields missing in the sources are omitted.\n")
